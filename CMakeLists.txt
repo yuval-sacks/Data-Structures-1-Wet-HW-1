@@ -3,4 +3,6 @@ project(wet1)
 
 set(CMAKE_CXX_STANDARD 17)
 
-add_executable(wet1 AVL_Tree.cpp)
+add_executable(wet1 AutoFleetRegistry.cpp
+        AutoFleetRegistry.h
+        AVLTree.h)
