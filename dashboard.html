@@ -1,0 +1,397 @@
+<!DOCTYPE html>
+<html lang="he" dir="rtl">
+<head>
+    <meta charset="UTF-8">
+    <title>AutoFleet AVL — Tree Visualizer & Live Telemetry</title>
+    <style>
+        body { font-family: system-ui, -apple-system, sans-serif; margin: 0; background: #0f172a; color: #e2e8f0; }
+        header { background: #1e293b; padding: 14px 24px; display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid #334155; }
+        h1 { margin: 0; font-size: 1.15rem; color: #38bdf8; }
+        .layout { display: grid; grid-template-columns: 370px 1fr; gap: 16px; padding: 16px; height: calc(100vh - 60px); box-sizing: border-box; }
+        .panel { background: #1e293b; border: 1px solid #334155; border-radius: 10px; padding: 14px; overflow-y: auto; }
+        .panel h2 { margin: 0 0 10px; font-size: 0.95rem; color: #94a3b8; border-bottom: 1px solid #334155; padding-bottom: 6px; }
+        .controls { display: flex; gap: 6px; margin-bottom: 10px; flex-wrap: wrap; }
+        input, button { background: #0f172a; color: #f8fafc; border: 1px solid #475569; border-radius: 6px; padding: 6px 10px; font-size: 0.85rem; }
+        button { cursor: pointer; background: #0284c7; border-color: #0284c7; font-weight: 600; }
+        button:hover { background: #0369a1; }
+        button.danger { background: #dc2626; border-color: #dc2626; }
+        button.secondary { background: #334155; border-color: #475569; }
+        .metrics-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 14px; }
+        .metric-card { background: #0f172a; padding: 8px 10px; border-radius: 6px; border: 1px solid #334155; }
+        .metric-card span { display: block; font-size: 0.72rem; color: #94a3b8; }
+        .metric-card strong { font-size: 1.05rem; color: #38bdf8; }
+        table { width: 100%; border-collapse: collapse; font-size: 0.78rem; }
+        th, td { border: 1px solid #334155; padding: 5px; text-align: center; }
+        th { background: #0f172a; color: #94a3b8; }
+        #canvasWrap { width: 100%; height: 100%; overflow: auto; background: #0b1120; border-radius: 8px; border: 1px solid #334155; }
+        .log { font-family: monospace; font-size: 0.8rem; background: #0f172a; padding: 8px; border-radius: 6px; margin-top: 8px; color: #a5f3fc; }
+    </style>
+</head>
+<body>
+<header>
+    <h1>AutoFleet Registry — AVL Tree Visualizer & Live Telemetry</h1>
+    <div class="controls" style="margin:0">
+        <label style="font-size:0.8rem;display:flex;align-items:center;gap:6px;">
+            טען JSON מהמנוע: <input type="file" id="jsonLoader" accept=".json">
+        </label>
+        <label style="font-size:0.8rem;display:flex;align-items:center;gap:6px;">
+            טען קובץ פקודות: <input type="file" id="cmdFileLoader" accept=".txt">
+        </label>
+        <button class="danger" onclick="globalReset()">Reset גלובלי</button>
+    </div>
+</header>
+
+<div class="layout">
+    <div class="panel">
+        <h2>תיבת פקודות (Command Console)</h2>
+        <div class="controls">
+            <input id="cmdInput" style="flex:1;direction:ltr" placeholder="INSERT 882140 IDLE" onkeydown="if(event.key==='Enter') runSingleCmd()">
+            <button onclick="runSingleCmd()">הרץ</button>
+        </div>
+        <div class="controls">
+            <button class="secondary" onclick="runPartADemo()">טען תרחיש בדיקות חלק A (שלבים 1–4)</button>
+        </div>
+        <div class="log" id="statusLog">מוכן. הזן פקודה, טען קובץ פקודות, או טען קובץ JSON שיוצא מ-C++.</div>
+
+        <h2 style="margin-top:14px;">מונים מבניים ותפעוליים</h2>
+        <div class="metrics-grid" id="metricsGrid"></div>
+
+        <h2>סטטיסטיקות זמנים (ns)</h2>
+        <table>
+            <thead><tr><th>פעולה</th><th>Count</th><th>Min</th><th>Max</th><th>Avg</th></tr></thead>
+            <tbody id="timingsBody"></tbody>
+        </table>
+    </div>
+
+    <div class="panel" style="display:flex;flex-direction:column;">
+        <h2>מבנה העץ (תומך עד גובה 8+ — מציג Plate, Status, Height, BF)</h2>
+        <div id="canvasWrap">
+            <svg id="treeSvg" width="1600" height="720"></svg>
+        </div>
+    </div>
+</div>
+
+<script>
+    class Node {
+        constructor(plate, status) {
+            this.plate = plate; this.status = status;
+            this.left = null; this.right = null; this.height = 0;
+        }
+    }
+
+    const state = {
+        root: null, size: 0,
+        telemetry: {
+            nodesVisitedSearch: 0, nodesVisitedUpdate: 0, singleRotations: 0,
+            balancingPointerChanges: 0, ordinaryPointerChanges: 0, heightUpdates: 0,
+            currentHeight: -1, maxObservedHeight: -1
+        },
+        timings: {
+            INSERT: { count: 0, minNs: 0, maxNs: 0, totalNs: 0 },
+            REMOVE: { count: 0, minNs: 0, maxNs: 0, totalNs: 0 },
+            FIND: { count: 0, minNs: 0, maxNs: 0, totalNs: 0 },
+            UPDATE_STATUS: { count: 0, minNs: 0, maxNs: 0, totalNs: 0 }
+        }
+    };
+
+    const h = n => n ? n.height : -1;
+    const bf = n => n ? h(n.left) - h(n.right) : 0;
+
+    function updateHeight(n) {
+        if (!n) return;
+        const nh = 1 + Math.max(h(n.left), h(n.right));
+        if (nh !== n.height) { n.height = nh; state.telemetry.heightUpdates++; }
+    }
+
+    function rotateRight(y) {
+        state.telemetry.singleRotations++;
+        const x = y.left, T2 = x.right;
+        if (T2 !== x) state.telemetry.balancingPointerChanges++;
+        y.left = T2;
+        if (y !== T2) state.telemetry.balancingPointerChanges++;
+        x.right = y;
+        updateHeight(y); updateHeight(x);
+        return x;
+    }
+
+    function rotateLeft(x) {
+        state.telemetry.singleRotations++;
+        const y = x.right, T2 = y.left;
+        if (T2 !== y) state.telemetry.balancingPointerChanges++;
+        x.right = T2;
+        if (x !== T2) state.telemetry.balancingPointerChanges++;
+        y.left = x;
+        updateHeight(x); updateHeight(y);
+        return y;
+    }
+
+    function rebalance(node, flag) {
+        flag.rotated = false;
+        updateHeight(node);
+        const b = bf(node);
+        if (b > 1) {
+            if (bf(node.left) < 0) {
+                const old = node.left;
+                node.left = rotateLeft(node.left);
+                if (node.left !== old) state.telemetry.balancingPointerChanges++;
+            }
+            flag.rotated = true;
+            return rotateRight(node);
+        }
+        if (b < -1) {
+            if (bf(node.right) > 0) {
+                const old = node.right;
+                node.right = rotateRight(node.right);
+                if (node.right !== old) state.telemetry.balancingPointerChanges++;
+            }
+            flag.rotated = true;
+            return rotateLeft(node);
+        }
+        return node;
+    }
+
+    function insertRec(node, plate, status, ctx) {
+        if (!node) {
+            ctx.inserted = true; ctx.ordinary = true; ctx.rotated = false;
+            return new Node(plate, status);
+        }
+        state.telemetry.nodesVisitedUpdate++;
+        if (plate < node.plate) {
+            const old = node.left;
+            node.left = insertRec(node.left, plate, status, ctx);
+            if (node.left !== old) {
+                if (ctx.rotated) state.telemetry.balancingPointerChanges++;
+                else if (ctx.ordinary) { state.telemetry.ordinaryPointerChanges++; ctx.ordinary = false; }
+            }
+        } else if (plate > node.plate) {
+            const old = node.right;
+            node.right = insertRec(node.right, plate, status, ctx);
+            if (node.right !== old) {
+                if (ctx.rotated) state.telemetry.balancingPointerChanges++;
+                else if (ctx.ordinary) { state.telemetry.ordinaryPointerChanges++; ctx.ordinary = false; }
+            }
+        } else {
+            node.status = status;
+            ctx.inserted = false; ctx.ordinary = false; ctx.rotated = false;
+            return node;
+        }
+        return rebalance(node, ctx);
+    }
+
+    function removeRec(node, plate, ctx) {
+        if (!node) { ctx.rotated = false; return null; }
+        state.telemetry.nodesVisitedUpdate++;
+        if (plate < node.plate) {
+            const old = node.left;
+            node.left = removeRec(node.left, plate, ctx);
+            if (node.left !== old) {
+                if (ctx.rotated) state.telemetry.balancingPointerChanges++;
+                else if (ctx.ordinary) { state.telemetry.ordinaryPointerChanges++; ctx.ordinary = false; }
+            }
+        } else if (plate > node.plate) {
+            const old = node.right;
+            node.right = removeRec(node.right, plate, ctx);
+            if (node.right !== old) {
+                if (ctx.rotated) state.telemetry.balancingPointerChanges++;
+                else if (ctx.ordinary) { state.telemetry.ordinaryPointerChanges++; ctx.ordinary = false; }
+            }
+        } else {
+            ctx.removed = true;
+            if (!node.left || !node.right) {
+                ctx.ordinary = true; ctx.rotated = false;
+                return node.left || node.right;
+            }
+            state.telemetry.nodesVisitedUpdate++;
+            let succ = node.right;
+            while (succ.left) { state.telemetry.nodesVisitedUpdate++; succ = succ.left; }
+            node.plate = succ.plate; node.status = succ.status;
+            const old = node.right;
+            node.right = removeRec(node.right, succ.plate, ctx);
+            if (node.right !== old) {
+                if (ctx.rotated) state.telemetry.balancingPointerChanges++;
+                else if (ctx.ordinary) { state.telemetry.ordinaryPointerChanges++; ctx.ordinary = false; }
+            }
+        }
+        return rebalance(node, ctx);
+    }
+
+    function recordTime(op, ns) {
+        const s = state.timings[op];
+        const val = Math.max(1, Math.round(ns));
+        if (s.count === 0 || val < s.minNs) s.minNs = val;
+        if (s.count === 0 || val > s.maxNs) s.maxNs = val;
+        s.totalNs += val; s.count++;
+    }
+
+    function execLine(raw) {
+        const parts = raw.trim().split(/\s+/);
+        if (!parts[0] || parts[0].startsWith('#')) return;
+        const cmd = parts[0].toUpperCase();
+        const plate = Number(parts[1]);
+        const t0 = performance.now();
+
+        if (cmd === 'INSERT' && parts.length >= 3) {
+            const ctx = { inserted: false, ordinary: false, rotated: false };
+            const old = state.root;
+            state.root = insertRec(state.root, plate, parts[2], ctx);
+            if (state.root !== old) {
+                if (ctx.rotated) state.telemetry.balancingPointerChanges++;
+                else if (ctx.ordinary) state.telemetry.ordinaryPointerChanges++;
+            }
+            if (ctx.inserted) state.size++;
+            state.telemetry.currentHeight = h(state.root);
+            state.telemetry.maxObservedHeight = Math.max(state.telemetry.maxObservedHeight, state.telemetry.currentHeight);
+            recordTime('INSERT', (performance.now() - t0) * 1e6);
+            setLog(`INSERT ${plate} ${parts[2]} -> OK`);
+        } else if (cmd === 'REMOVE' && parts.length >= 2) {
+            const ctx = { removed: false, ordinary: false, rotated: false };
+            const old = state.root;
+            state.root = removeRec(state.root, plate, ctx);
+            if (state.root !== old) {
+                if (ctx.rotated) state.telemetry.balancingPointerChanges++;
+                else if (ctx.ordinary) state.telemetry.ordinaryPointerChanges++;
+            }
+            if (ctx.removed) state.size--;
+            state.telemetry.currentHeight = h(state.root);
+            recordTime('REMOVE', (performance.now() - t0) * 1e6);
+            setLog(`REMOVE ${plate} -> OK`);
+        } else if (cmd === 'FIND' && parts.length >= 2) {
+            let cur = state.root, found = null;
+            while (cur) {
+                state.telemetry.nodesVisitedSearch++;
+                if (plate < cur.plate) cur = cur.left;
+                else if (plate > cur.plate) cur = cur.right;
+                else { found = cur; break; }
+            }
+            recordTime('FIND', (performance.now() - t0) * 1e6);
+            setLog(found ? `FIND ${plate} -> FOUND (${found.status})` : `FIND ${plate} -> NOT_FOUND`);
+        } else if (cmd === 'UPDATE_STATUS' && parts.length >= 3) {
+            let cur = state.root, found = null;
+            while (cur) {
+                state.telemetry.nodesVisitedSearch++;
+                if (plate < cur.plate) cur = cur.left;
+                else if (plate > cur.plate) cur = cur.right;
+                else { found = cur; break; }
+            }
+            if (found) found.status = parts[2];
+            recordTime('UPDATE_STATUS', (performance.now() - t0) * 1e6);
+            setLog(found ? `UPDATE_STATUS ${plate} ${parts[2]} -> UPDATED` : `UPDATE_STATUS ${plate} -> NOT_FOUND`);
+        } else if (cmd === 'RESET') {
+            globalReset();
+        }
+    }
+
+    function setLog(txt) { document.getElementById('statusLog').textContent = txt; }
+
+    function globalReset() {
+        state.root = null; state.size = 0;
+        Object.keys(state.telemetry).forEach(k => state.telemetry[k] = k.includes('Height') ? -1 : 0);
+        Object.values(state.timings).forEach(s => { s.count = s.minNs = s.maxNs = s.totalNs = 0; });
+        setLog('RESET -> המערכת אופסה.');
+        renderAll();
+    }
+
+    function runSingleCmd() {
+        const inp = document.getElementById('cmdInput');
+        execLine(inp.value); inp.value = ''; renderAll();
+    }
+
+    function runPartADemo() {
+        globalReset();
+        ['INSERT 50 IDLE','INSERT 20 IDLE','INSERT 80 IDLE','INSERT 10 IDLE','INSERT 30 IDLE',
+            'INSERT 35 EN_ROUTE','FIND 30','INSERT 90 CHARGING','REMOVE 10'].forEach(execLine);
+        setLog('הורצו שלבים 1–4 של חלק A.');
+        renderAll();
+    }
+
+    document.getElementById('jsonLoader').addEventListener('change', e => {
+        const file = e.target.files[0]; if (!file) return;
+        const r = new FileReader();
+        r.onload = () => {
+            const data = JSON.parse(r.result);
+            state.root = data.tree; state.size = data.size;
+            Object.assign(state.telemetry, data.telemetry);
+            ['INSERT','REMOVE','FIND','UPDATE_STATUS'].forEach(op => {
+                const t = data.timings[op];
+                state.timings[op] = { count: t.count, minNs: t.minNs, maxNs: t.maxNs, totalNs: t.avgNs * t.count };
+            });
+            setLog(`נטען קובץ JSON מהמנוע: ${data.lastMessage || 'OK'}`);
+            renderAll();
+        };
+        r.readAsText(file);
+    });
+
+    document.getElementById('cmdFileLoader').addEventListener('change', e => {
+        const file = e.target.files[0]; if (!file) return;
+        const r = new FileReader();
+        r.onload = () => {
+            r.result.split(/\r?\n/).forEach(execLine);
+            setLog(`נטען והורץ קובץ פקודות: ${file.name}`);
+            renderAll();
+        };
+        r.readAsText(file);
+    });
+
+    function renderAll() {
+        const m = state.telemetry;
+        const items = [
+            ['גודל העץ (Size)', state.size],
+            ['גובה נוכחי / מרבי', `${m.currentHeight} / ${m.maxObservedHeight}`],
+            ['Nodes Visited (Search)', m.nodesVisitedSearch],
+            ['Nodes Visited (Update)', m.nodesVisitedUpdate],
+            ['Single Rotations', m.singleRotations],
+            ['Balancing Ptr Changes', m.balancingPointerChanges],
+            ['Ordinary Ptr Changes', m.ordinaryPointerChanges],
+            ['Height Updates', m.heightUpdates]
+        ];
+        document.getElementById('metricsGrid').innerHTML = items.map(
+            ([label, val]) => `<div class="metric-card"><span>${label}</span><strong>${val}</strong></div>`
+        ).join('');
+
+        document.getElementById('timingsBody').innerHTML = Object.entries(state.timings).map(([op, s]) => {
+            const avg = s.count ? Math.round(s.totalNs / s.count) : 0;
+            return `<tr><td>${op}</td><td>${s.count}</td><td>${s.minNs}</td><td>${s.maxNs}</td><td>${avg}</td></tr>`;
+        }).join('');
+
+        renderTreeSvg();
+    }
+
+    function renderTreeSvg() {
+        const svg = document.getElementById('treeSvg');
+        svg.innerHTML = '';
+        if (!state.root) return;
+
+        const height = state.root.height ?? 0;
+        const width = Math.max(1200, Math.pow(2, Math.min(height + 1, 9)) * 28);
+        const svgHeight = Math.max(520, (height + 2) * 82);
+        svg.setAttribute('width', width);
+        svg.setAttribute('height', svgHeight);
+
+        function draw(node, x, y, dx) {
+            if (!node) return;
+            const childY = y + 78;
+            if (node.left) {
+                svg.innerHTML += `<line x1="${x}" y1="${y}" x2="${x - dx}" y2="${childY}" stroke="#475569" stroke-width="2"/>`;
+                draw(node.left, x - dx, childY, dx / 2);
+            }
+            if (node.right) {
+                svg.innerHTML += `<line x1="${x}" y1="${y}" x2="${x + dx}" y2="${childY}" stroke="#475569" stroke-width="2"/>`;
+                draw(node.right, x + dx, childY, dx / 2);
+            }
+            const nodeBf = node.bf !== undefined ? node.bf : bf(node);
+            const fill = node.status === 'EN_ROUTE' ? '#0369a1' : (node.status === 'CHARGING' ? '#b45309' : '#1e293b');
+            svg.innerHTML += `
+      <g>
+        <rect x="${x - 36}" y="${y - 22}" width="72" height="44" rx="8" fill="${fill}" stroke="#38bdf8" stroke-width="2"/>
+        <text x="${x}" y="${y - 4}" fill="#f8fafc" font-size="12" font-weight="bold" text-anchor="middle">${node.plate}</text>
+        <text x="${x}" y="${y + 13}" fill="#bae6fd" font-size="10" text-anchor="middle">h:${node.height} | BF:${nodeBf}</text>
+      </g>`;
+        }
+
+        draw(state.root, width / 2, 42, width / 4);
+    }
+
+    renderAll();
+</script>
+</body>
+</html>
